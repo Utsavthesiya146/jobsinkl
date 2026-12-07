@@ -39,7 +39,7 @@ jobs:
             exit 1
           fi
 
-          echo -n "$APPLE_PROVISIONING_PROFILE_BASE64" | base64 --decode > /tmp/profile.mobileprovision
+          echo -n "$APPLE_PROVISIONING_PROFILE_BASE64" | tr -d '\r\n ' | base64 --decode > /tmp/profile.mobileprovision
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
           PROFILE_PLIST=$(security cms -D -i /tmp/profile.mobileprovision)
           PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin <<< "$PROFILE_PLIST")
@@ -51,11 +51,30 @@ jobs:
           KEYCHAIN_PASS=$(openssl rand -hex 16)
           echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
-          echo -n "$APPLE_DIST_CERT_BASE64" | base64 --decode > /tmp/dist.p12
+          echo -n "$APPLE_DIST_CERT_BASE64" | tr -d '\r\n ' | base64 --decode > /tmp/dist.p12
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import /tmp/dist.p12 -P "$APPLE_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+
+          if ! security import /tmp/dist.p12 -P "$APPLE_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH" 2>/dev/null; then
+            echo "Converting OpenSSL 3 PKCS12 to macOS-compatible legacy PKCS12..."
+            OSSL3=""
+            for p in "/opt/homebrew/opt/openssl@3/bin/openssl" "/usr/local/opt/openssl@3/bin/openssl" "$(brew --prefix openssl@3 2>/dev/null || true)/bin/openssl"; do
+              if [ -x "$p" ]; then
+                OSSL3="$p"
+                break
+              fi
+            done
+            if [ -z "$OSSL3" ]; then
+              brew install openssl@3
+              OSSL3="$(brew --prefix openssl@3)/bin/openssl"
+            fi
+            "$OSSL3" pkcs12 -in /tmp/dist.p12 -nodes -passin "pass:$APPLE_DIST_CERT_PASSWORD" -out /tmp/dist.pem
+            "$OSSL3" pkcs12 -export -legacy -in /tmp/dist.pem -out /tmp/dist-legacy.p12 -passout "pass:$APPLE_DIST_CERT_PASSWORD"
+            rm -f /tmp/dist.pem
+            security import /tmp/dist-legacy.p12 -P "$APPLE_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          fi
+
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security list-keychain -d user -s "$KEYCHAIN_PATH"
 
@@ -125,7 +144,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.appstoreconnect/private_keys"
-          echo -n "$API_KEY_BASE64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+          echo -n "$API_KEY_BASE64" | tr -d '\r\n ' | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
           IPA_FILE=$(find "$RUNNER_TEMP/ipa" -name "*.ipa" | head -n 1)
           xcrun altool --upload-app \
             --type ios \
@@ -144,7 +163,7 @@ jobs:
       - name: Clean up signing files
         if: always()
         run: |
-          rm -f /tmp/dist.p12 /tmp/profile.mobileprovision /tmp/ExportOptions.plist
+          rm -f /tmp/dist.p12 /tmp/dist-legacy.p12 /tmp/dist.pem /tmp/profile.mobileprovision /tmp/ExportOptions.plist
           rm -rf "$HOME/.appstoreconnect/private_keys"
           if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
