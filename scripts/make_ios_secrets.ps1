@@ -20,16 +20,16 @@ $p8Path = Get-ChildItem $dir -Filter "*.p8" | Select-Object -First 1
 if (-not $existingP12) {
     if (-not (Test-Path $keyPath)) { throw "Missing $keyPath" }
     if (-not (Test-Path $cerPath)) {
-        throw "Missing $cerPath — Download the Apple Distribution certificate (.cer) and save it as ios_signing\distribution.cer (or put your existing .p12 in ios_signing\)"
+        throw "Missing $cerPath - Download the Apple Distribution certificate (.cer) and save it as ios_signing\distribution.cer (or put your existing .p12 in ios_signing\)"
     }
     & $openssl x509 -in $cerPath -inform DER -out $pemPath -outform PEM
     & $openssl pkcs12 -export -out $p12Path -inkey $keyPath -in $pemPath -passout "pass:$P12Password"
 }
 if (-not $provPath) {
-    throw "Missing .mobileprovision in ios_signing\ — Download your App Store provisioning profile into ios_signing\"
+    throw "Missing .mobileprovision in ios_signing\ - Download your App Store provisioning profile into ios_signing\"
 }
 if (-not $p8Path) {
-    throw "Missing .p8 API key in ios_signing\ — Download your App Store Connect API key (.p8) into ios_signing\"
+    throw "Missing .p8 API key in ios_signing\ - Download your App Store Connect API key (.p8) into ios_signing\"
 }
 
 $p12Base64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($p12Path))
