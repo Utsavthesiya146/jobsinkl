@@ -1,0 +1,151 @@
+name: Build & Upload iOS to TestFlight
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-and-upload-testflight:
+    runs-on: macos-latest
+    env:
+      BUNDLE_ID: com.jobsinkl.app
+      TEAM_ID: VX698YBG86
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install Flutter packages
+        run: flutter pub get
+
+      - name: Configure temporary macOS keychain & import signing assets
+        env:
+          APPLE_DIST_CERT_BASE64: ${{ secrets.APPLE_DIST_CERT_BASE64 }}
+          APPLE_DIST_CERT_PASSWORD: ${{ secrets.APPLE_DIST_CERT_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$APPLE_DIST_CERT_BASE64" ] || [ -z "$APPLE_DIST_CERT_PASSWORD" ] || [ -z "$APPLE_PROVISIONING_PROFILE_BASE64" ]; then
+            echo "ERROR: Missing iOS signing secrets. Add APPLE_DIST_CERT_BASE64, APPLE_DIST_CERT_PASSWORD, APPLE_PROVISIONING_PROFILE_BASE64, APP_STORE_CONNECT_API_KEY_ID, APP_STORE_CONNECT_API_ISSUER_ID, and APP_STORE_CONNECT_API_KEY_BASE64 in GitHub Settings -> Secrets -> Actions."
+            exit 1
+          fi
+
+          echo -n "$APPLE_PROVISIONING_PROFILE_BASE64" | base64 --decode > /tmp/profile.mobileprovision
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          PROFILE_PLIST=$(security cms -D -i /tmp/profile.mobileprovision)
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin <<< "$PROFILE_PLIST")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" /dev/stdin <<< "$PROFILE_PLIST")
+          cp /tmp/profile.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS=$(openssl rand -hex 16)
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+          echo -n "$APPLE_DIST_CERT_BASE64" | base64 --decode > /tmp/dist.p12
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import /tmp/dist.p12 -P "$APPLE_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          CERT_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(.*Distribution[^"]*\)".*/\1/p' | head -n 1)
+          if [ -z "$CERT_IDENTITY" ]; then
+            echo "ERROR: No Distribution signing identity found in imported .p12"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+            exit 1
+          fi
+          echo "CERT_IDENTITY=$CERT_IDENTITY" >> "$GITHUB_ENV"
+
+          python3 - <<'PY'
+          import os, plistlib
+          cert_type = "iPhone Distribution" if os.environ["CERT_IDENTITY"].startswith("iPhone Distribution") else "Apple Distribution"
+          opts = {
+              "method": "app-store-connect",
+              "teamID": os.environ["TEAM_ID"],
+              "signingStyle": "manual",
+              "signingCertificate": cert_type,
+              "provisioningProfiles": {
+                  os.environ["BUNDLE_ID"]: os.environ["PROFILE_NAME"]
+              },
+              "stripSwiftSymbols": True,
+              "uploadSymbols": True,
+          }
+          with open("/tmp/ExportOptions.plist", "wb") as f:
+              plistlib.dump(opts, f)
+          PY
+
+      - name: Build Flutter iOS release (prepare CocoaPods & Flutter artifacts)
+        run: |
+          BUILD_NUMBER=$((100 + GITHUB_RUN_NUMBER))
+          flutter build ios --release --no-codesign --build-number="$BUILD_NUMBER"
+
+      - name: Configure Runner Release signing & export signed IPA
+        run: |
+          set -euo pipefail
+          ruby -e '
+            require "xcodeproj"
+            proj = Xcodeproj::Project.open("ios/Runner.xcodeproj")
+            target = proj.targets.find { |t| t.name == "Runner" }
+            cfg = target.build_configurations.find { |c| c.name == "Release" }
+            cfg.build_settings["CODE_SIGN_STYLE"] = "Manual"
+            cfg.build_settings["DEVELOPMENT_TEAM"] = ENV["TEAM_ID"]
+            cfg.build_settings["CODE_SIGN_IDENTITY"] = ENV["CERT_IDENTITY"]
+            cfg.build_settings["PROVISIONING_PROFILE_SPECIFIER"] = ENV["PROFILE_NAME"]
+            proj.save
+          '
+
+          xcodebuild -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            archive
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            -exportOptionsPlist /tmp/ExportOptions.plist \
+            -exportPath "$RUNNER_TEMP/ipa"
+
+      - name: Upload IPA to App Store Connect (TestFlight)
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          echo -n "$API_KEY_BASE64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
+          IPA_FILE=$(find "$RUNNER_TEMP/ipa" -name "*.ipa" | head -n 1)
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA_FILE" \
+            --apiKey "$KEY_ID" \
+            --apiIssuer "$ISSUER_ID"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: JobsInKL-iOS-IPA
+          path: ${{ runner.temp }}/ipa/*.ipa
+          if-no-files-found: ignore
+
+      - name: Clean up signing files
+        if: always()
+        run: |
+          rm -f /tmp/dist.p12 /tmp/profile.mobileprovision /tmp/ExportOptions.plist
+          rm -rf "$HOME/.appstoreconnect/private_keys"
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
