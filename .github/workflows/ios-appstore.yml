@@ -67,6 +67,7 @@ jobs:
           PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin <<< "$PROFILE_PLIST")
           PROFILE_NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" /dev/stdin <<< "$PROFILE_PLIST")
           cp /tmp/profile.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          export PROFILE_NAME
           echo "PROFILE_NAME=$PROFILE_NAME" >> "$GITHUB_ENV"
 
           KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
@@ -105,6 +106,7 @@ jobs:
             security find-identity -v -p codesigning "$KEYCHAIN_PATH"
             exit 1
           fi
+          export CERT_IDENTITY
           echo "CERT_IDENTITY=$CERT_IDENTITY" >> "$GITHUB_ENV"
 
           python3 - <<'PY'
